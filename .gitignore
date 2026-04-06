@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Local research and private working files
+autoresearch/
+research/
+program.md
+proposal.md
+
+# Reference repos copied into the workspace but not part of this repo
+amm-challenge/
+prop-amm-challenge/
