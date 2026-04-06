@@ -19,6 +19,20 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--steps", type=int, default=None, help="Steps per simulation")
     run_parser.add_argument("--seed-start", type=int, default=0, help="Starting simulation seed")
     run_parser.add_argument("--json", action="store_true", help="Print full JSON results")
+    run_parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of parallel workers (default: 1, serial execution)",
+    )
+    run_parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        help=(
+            "Run strategy in a sandboxed subprocess with restricted imports/builtins. "
+            "Uses nsjail for OS-level isolation when available."
+        ),
+    )
     return parser
 
 
@@ -29,16 +43,26 @@ def main(argv: list[str] | None = None) -> int:
     if args.command != "run":
         parser.error(f"Unknown command: {args.command}")
 
-    strategy_factory = load_strategy_factory(args.strategy_path)
     base_config = ChallengeConfig()
     if args.steps is not None:
         base_config = replace(base_config, process=replace(base_config.process, n_steps=args.steps))
 
+    use_sandbox = args.sandbox
+    num_workers = args.workers
+
+    # When running serial + unsandboxed, we can load the factory in-process
+    strategy_factory = None
+    if not use_sandbox and num_workers <= 1:
+        strategy_factory = load_strategy_factory(args.strategy_path)
+
     batch = run_batch(
         strategy_factory,
+        strategy_path=args.strategy_path,
         base_config=base_config,
         n_simulations=args.simulations,
         seed_start=args.seed_start,
+        workers=num_workers,
+        sandbox=use_sandbox,
     )
 
     if args.json:
