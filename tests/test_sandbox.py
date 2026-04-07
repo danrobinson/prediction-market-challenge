@@ -6,6 +6,7 @@ import unittest
 
 from orderbook_pm_challenge.config import ChallengeConfig, JumpDiffusionConfig, ParameterVariance
 from orderbook_pm_challenge.runner import run_batch
+from orderbook_pm_challenge.sandbox import run_sandboxed_simulation
 
 
 def _write_strategy(code: str) -> str:
@@ -65,6 +66,27 @@ class Strategy(BaseStrategy):
     def on_step(self, state):
         open("/etc/passwd")
         return []
+"""
+
+EVIL_SAVED_OPEN = """\
+from orderbook_pm_challenge.strategy import BaseStrategy
+
+saved_open = open
+
+class Strategy(BaseStrategy):
+    def on_step(self, state):
+        with saved_open("/tmp/should_not_exist", "w") as handle:
+            handle.write("sandbox escape")
+        return []
+"""
+
+SLOW_STRATEGY = """\
+from orderbook_pm_challenge.strategy import BaseStrategy
+
+class Strategy(BaseStrategy):
+    def on_step(self, state):
+        while True:
+            pass
 """
 
 
@@ -138,6 +160,36 @@ class SandboxTests(unittest.TestCase):
             )
             self.assertEqual(batch.failure_count, 1)
             self.assertIn("not allowed in sandbox", batch.simulation_results[0].error)
+        finally:
+            os.unlink(path)
+
+    def test_sandbox_blocks_saved_open_reference(self) -> None:
+        path = _write_strategy(EVIL_SAVED_OPEN)
+        try:
+            batch = run_batch(
+                strategy_path=path, base_config=SHORT_CONFIG,
+                n_simulations=1, sandbox=True,
+            )
+            self.assertEqual(batch.failure_count, 1)
+            self.assertIn("builtin 'open' is not allowed", batch.simulation_results[0].error)
+            self.assertFalse(os.path.exists("/tmp/should_not_exist"))
+        finally:
+            os.unlink(path)
+            if os.path.exists("/tmp/should_not_exist"):
+                os.unlink("/tmp/should_not_exist")
+
+    def test_sandbox_timeout_returns_failed_result(self) -> None:
+        path = _write_strategy(SLOW_STRATEGY)
+        try:
+            result = run_sandboxed_simulation(
+                path,
+                ChallengeConfig(process=JumpDiffusionConfig(n_steps=1)),
+                ParameterVariance(),
+                seed=0,
+                timeout=1,
+            )
+            self.assertTrue(result.failed)
+            self.assertIn("timed out", result.error or "")
         finally:
             os.unlink(path)
 

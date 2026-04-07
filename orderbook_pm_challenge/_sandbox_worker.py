@@ -26,9 +26,12 @@ from orderbook_pm_challenge.config import (
     RetailFlowConfig,
 )
 from orderbook_pm_challenge.engine import SimulationEngine
-from orderbook_pm_challenge.loader import load_strategy_factory
 from orderbook_pm_challenge.runner import sample_config
-from orderbook_pm_challenge.sandbox import install_builtin_restrictions, install_import_restrictions
+from orderbook_pm_challenge.sandbox import (
+    install_builtin_restrictions,
+    install_import_restrictions,
+    load_strategy_factory_in_sandbox,
+)
 
 
 def _config_from_dict(d: dict) -> ChallengeConfig:
@@ -64,10 +67,9 @@ def main() -> int:
     install_import_restrictions()
 
     try:
-        factory = load_strategy_factory(strategy_path)
+        factory = load_strategy_factory_in_sandbox(strategy_path)
 
-        # Phase 2: block dangerous builtins AFTER the strategy module is
-        # loaded (the import machinery needs open/exec to read .py files)
+        # Phase 2: block dangerous builtins globally for runtime code.
         install_builtin_restrictions()
 
         sim_config = sample_config(base_config, variance, seed=seed)

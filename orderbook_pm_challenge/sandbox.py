@@ -16,12 +16,14 @@ Provides two layers of isolation:
 from __future__ import annotations
 
 import builtins
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from dataclasses import asdict
 from pathlib import Path
 
@@ -128,6 +130,48 @@ def install_builtin_restrictions() -> None:
     """
     for name in BLOCKED_BUILTINS:
         setattr(builtins, name, _make_blocked(name))
+
+
+def _sandbox_builtins_dict() -> dict[str, object]:
+    """Return a builtins mapping with sandbox restrictions applied.
+
+    This is used while executing the untrusted strategy module so that
+    module-level code cannot cache references to dangerous builtins before
+    the global restrictions are installed.
+    """
+    sandboxed = dict(vars(builtins))
+    for name in BLOCKED_BUILTINS:
+        sandboxed[name] = _make_blocked(name)
+    return sandboxed
+
+
+def load_strategy_factory_in_sandbox(strategy_path: str):
+    """Load a strategy module with restricted builtins from first execution."""
+    path = Path(strategy_path).expanduser().resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"Strategy file does not exist: {path}")
+
+    module_name = f"orderbook_pm_strategy_{abs(hash(str(path)))}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load strategy module from {path}")
+
+    module = importlib.util.module_from_spec(spec)
+    assert isinstance(module, types.ModuleType)
+    module.__dict__["__builtins__"] = _sandbox_builtins_dict()
+    spec.loader.exec_module(module)
+
+    strategy_cls = getattr(module, "Strategy", None)
+    if strategy_cls is None:
+        raise AttributeError(f"{path} does not define a Strategy class")
+
+    def factory():
+        instance = strategy_cls()
+        if not hasattr(instance, "on_step"):
+            raise TypeError("Strategy instance must define on_step(state)")
+        return instance
+
+    return factory
 
 
 # ---------------------------------------------------------------------------
@@ -285,16 +329,28 @@ def run_sandboxed_simulation(
         "seed": seed,
     })
 
-    if nsjail_path:
-        package_path = str(Path(__file__).parent.resolve())
-        nsjail_cfg = _generate_nsjail_config(
-            python_bin, strategy_path, package_path, time_limit=timeout,
-        )
-        cfg_fd, cfg_path = tempfile.mkstemp(suffix=".cfg", prefix="nsjail_pm_")
-        try:
-            with os.fdopen(cfg_fd, "w") as f:
-                f.write(nsjail_cfg)
-            cmd = [nsjail_path, "--config", cfg_path, "--", python_bin, "-m", worker_module]
+    try:
+        if nsjail_path:
+            package_path = str(Path(__file__).parent.resolve())
+            nsjail_cfg = _generate_nsjail_config(
+                python_bin, strategy_path, package_path, time_limit=timeout,
+            )
+            cfg_fd, cfg_path = tempfile.mkstemp(suffix=".cfg", prefix="nsjail_pm_")
+            try:
+                with os.fdopen(cfg_fd, "w") as f:
+                    f.write(nsjail_cfg)
+                cmd = [nsjail_path, "--config", cfg_path, "--", python_bin, "-m", worker_module]
+                proc = subprocess.run(
+                    cmd,
+                    input=task_payload + "\n",
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+            finally:
+                os.unlink(cfg_path)
+        else:
+            cmd = [python_bin, "-m", worker_module]
             proc = subprocess.run(
                 cmd,
                 input=task_payload + "\n",
@@ -302,16 +358,11 @@ def run_sandboxed_simulation(
                 text=True,
                 timeout=timeout,
             )
-        finally:
-            os.unlink(cfg_path)
-    else:
-        cmd = [python_bin, "-m", worker_module]
-        proc = subprocess.run(
-            cmd,
-            input=task_payload + "\n",
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+    except subprocess.TimeoutExpired:
+        return _make_failed_result(
+            seed,
+            config,
+            f"Sandbox worker timed out after {timeout} seconds",
         )
 
     # Try to parse the worker's JSON output regardless of exit code -
