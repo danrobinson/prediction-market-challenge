@@ -6,7 +6,7 @@ import unittest
 
 from orderbook_pm_challenge.config import ChallengeConfig, JumpDiffusionConfig, ParameterVariance
 from orderbook_pm_challenge.runner import run_batch
-from orderbook_pm_challenge.sandbox import run_sandboxed_simulation
+from orderbook_pm_challenge.sandbox import _generate_nsjail_config, run_sandboxed_simulation
 
 
 def _write_strategy(code: str) -> str:
@@ -44,6 +44,22 @@ class Strategy:
 
 EVIL_IMPORT_SOCKET = """\
 import socket
+
+class Strategy:
+    def on_step(self, state):
+        return []
+"""
+
+EVIL_IMPORT_IO = """\
+import io
+
+class Strategy:
+    def on_step(self, state):
+        return []
+"""
+
+EVIL_IMPORT_SANDBOX_MODULE = """\
+import orderbook_pm_challenge.sandbox
 
 class Strategy:
     def on_step(self, state):
@@ -89,6 +105,15 @@ class Strategy(BaseStrategy):
             pass
 """
 
+NOISY_STRATEGY = """\
+from orderbook_pm_challenge.strategy import BaseStrategy
+
+class Strategy(BaseStrategy):
+    def on_step(self, state):
+        print("x" * (2**20 + 1024))
+        return []
+"""
+
 
 class SandboxTests(unittest.TestCase):
     def test_good_strategy_succeeds_in_sandbox(self) -> None:
@@ -129,6 +154,30 @@ class SandboxTests(unittest.TestCase):
 
     def test_sandbox_blocks_import_socket(self) -> None:
         path = _write_strategy(EVIL_IMPORT_SOCKET)
+        try:
+            batch = run_batch(
+                strategy_path=path, base_config=SHORT_CONFIG,
+                n_simulations=1, sandbox=True,
+            )
+            self.assertEqual(batch.failure_count, 1)
+            self.assertIn("not allowed in sandbox", batch.simulation_results[0].error)
+        finally:
+            os.unlink(path)
+
+    def test_sandbox_blocks_import_io(self) -> None:
+        path = _write_strategy(EVIL_IMPORT_IO)
+        try:
+            batch = run_batch(
+                strategy_path=path, base_config=SHORT_CONFIG,
+                n_simulations=1, sandbox=True,
+            )
+            self.assertEqual(batch.failure_count, 1)
+            self.assertIn("not allowed in sandbox", batch.simulation_results[0].error)
+        finally:
+            os.unlink(path)
+
+    def test_sandbox_blocks_import_of_internal_sandbox_module(self) -> None:
+        path = _write_strategy(EVIL_IMPORT_SANDBOX_MODULE)
         try:
             batch = run_batch(
                 strategy_path=path, base_config=SHORT_CONFIG,
@@ -192,6 +241,32 @@ class SandboxTests(unittest.TestCase):
             self.assertIn("timed out", result.error or "")
         finally:
             os.unlink(path)
+
+    def test_sandbox_output_limit_returns_failed_result(self) -> None:
+        path = _write_strategy(NOISY_STRATEGY)
+        try:
+            result = run_sandboxed_simulation(
+                path,
+                ChallengeConfig(process=JumpDiffusionConfig(n_steps=1)),
+                ParameterVariance(),
+                seed=0,
+                max_output_bytes=1024,
+            )
+            self.assertTrue(result.failed)
+            self.assertIn("stdout limit", result.error or "")
+        finally:
+            os.unlink(path)
+
+    def test_nsjail_config_includes_pid_and_seccomp_limits(self) -> None:
+        config = _generate_nsjail_config(
+            python_bin="/usr/bin/python3",
+            strategy_path="/tmp/strategy.py",
+            package_path="/tmp/package",
+        )
+        self.assertIn("keep_env: false", config)
+        self.assertIn("cgroup_pids_max: 32", config)
+        self.assertIn("cgroup_cpu_ms_per_sec: 1000", config)
+        self.assertIn('seccomp_string: "ERRNO(1) {', config)
 
 
 class ParallelTests(unittest.TestCase):

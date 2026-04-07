@@ -49,16 +49,40 @@ ALLOWED_MODULES: frozenset[str] = frozenset({
     "dataclasses", "typing", "typing_extensions", "enum", "abc",
     # Utilities
     "copy", "string", "re", "json", "csv", "struct",
-    "datetime", "time", "hashlib", "io",
+    "datetime", "time", "hashlib",
     # Scientific computing (commonly used in quant strategies)
     "numpy", "scipy", "pandas",
     # This package (for types, base classes, etc.)
     "orderbook_pm_challenge",
 })
 
+SAFE_ORDERBOOK_PM_IMPORTS: frozenset[str] = frozenset({
+    "orderbook_pm_challenge",
+    "orderbook_pm_challenge.config",
+    "orderbook_pm_challenge.strategy",
+    "orderbook_pm_challenge.types",
+})
+
 BLOCKED_BUILTINS: frozenset[str] = frozenset({
     "open", "breakpoint",
 })
+
+MAX_OUTPUT_BYTES = 1 << 20
+NSJAIL_PID_LIMIT = 32
+NSJAIL_CPU_MS_PER_SEC = 1000
+
+NSJAIL_SECCOMP_POLICY = """\
+ERRNO(1) {
+  execve, execveat,
+  fork, vfork, clone, clone3,
+  socket, socketpair, connect, accept, accept4, bind, listen,
+  ptrace, process_vm_readv, process_vm_writev,
+  bpf, userfaultfd, perf_event_open,
+  mount, umount2, pivot_root, setns, unshare,
+  init_module, finit_module, delete_module
+}
+DEFAULT ALLOW
+"""
 
 # ---------------------------------------------------------------------------
 # Python-level sandboxing
@@ -95,6 +119,11 @@ def _restricted_import(name, globals=None, locals=None, fromlist=(), level=0):
     # Only enforce the allowlist on direct imports (nesting == 0)
     if _import_nesting == 0:
         base = name.split(".")[0]
+        if base == "orderbook_pm_challenge" and name not in SAFE_ORDERBOOK_PM_IMPORTS:
+            raise ImportError(
+                f"Import of '{name}' is not allowed in sandbox mode. "
+                f"Allowed orderbook_pm_challenge imports: {', '.join(sorted(SAFE_ORDERBOOK_PM_IMPORTS))}"
+            )
         # Allow CPython internal/private C-extension modules (e.g. _io,
         # _collections_abc).  These are implementation details of the
         # stdlib needed by the import machinery itself; the nsjail layer
@@ -244,6 +273,7 @@ mode: ONCE
 hostname: "sandbox"
 time_limit: {time_limit}
 max_cpus: 1
+keep_env: false
 
 rlimit_as_type: SOFT
 rlimit_as: {memory_limit_mb}
@@ -251,12 +281,16 @@ rlimit_cpu_type: SOFT
 rlimit_cpu: {time_limit}
 rlimit_fsize: 1
 rlimit_nofile: 64
+cgroup_pids_max: {NSJAIL_PID_LIMIT}
+cgroup_cpu_ms_per_sec: {NSJAIL_CPU_MS_PER_SEC}
 
 clone_newnet: true
 clone_newuser: true
 clone_newns: true
 clone_newpid: true
 clone_newipc: true
+
+seccomp_string: "{NSJAIL_SECCOMP_POLICY.strip().replace(chr(10), ' ')}"
 
 {mount_block}
 """
@@ -304,6 +338,18 @@ def _make_failed_result(
     )
 
 
+def _read_text_with_limit(fileobj, *, limit: int) -> tuple[str | None, int]:
+    """Read UTF-8 text from a temporary file if it is within the size limit."""
+    fileobj.flush()
+    fileobj.seek(0, os.SEEK_END)
+    size = fileobj.tell()
+    fileobj.seek(0)
+    if size > limit:
+        return None, size
+    data = fileobj.read()
+    return data.decode("utf-8", errors="replace"), size
+
+
 def run_sandboxed_simulation(
     strategy_path: str,
     config: ChallengeConfig,
@@ -312,6 +358,7 @@ def run_sandboxed_simulation(
     *,
     nsjail_path: str | None = None,
     timeout: int = 300,
+    max_output_bytes: int = MAX_OUTPUT_BYTES,
 ) -> SimulationResult:
     """Run a single simulation in a sandboxed subprocess.
 
@@ -329,46 +376,63 @@ def run_sandboxed_simulation(
         "seed": seed,
     })
 
-    try:
-        if nsjail_path:
-            package_path = str(Path(__file__).parent.resolve())
-            nsjail_cfg = _generate_nsjail_config(
-                python_bin, strategy_path, package_path, time_limit=timeout,
-            )
-            cfg_fd, cfg_path = tempfile.mkstemp(suffix=".cfg", prefix="nsjail_pm_")
-            try:
-                with os.fdopen(cfg_fd, "w") as f:
-                    f.write(nsjail_cfg)
-                cmd = [nsjail_path, "--config", cfg_path, "--", python_bin, "-m", worker_module]
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        try:
+            if nsjail_path:
+                package_path = str(Path(__file__).parent.resolve())
+                nsjail_cfg = _generate_nsjail_config(
+                    python_bin, strategy_path, package_path, time_limit=timeout,
+                )
+                cfg_fd, cfg_path = tempfile.mkstemp(suffix=".cfg", prefix="nsjail_pm_")
+                try:
+                    with os.fdopen(cfg_fd, "w") as f:
+                        f.write(nsjail_cfg)
+                    cmd = [nsjail_path, "--config", cfg_path, "--", python_bin, "-m", worker_module]
+                    proc = subprocess.run(
+                        cmd,
+                        input=(task_payload + "\n").encode("utf-8"),
+                        stdout=stdout_file,
+                        stderr=stderr_file,
+                        timeout=timeout,
+                    )
+                finally:
+                    os.unlink(cfg_path)
+            else:
+                cmd = [python_bin, "-m", worker_module]
                 proc = subprocess.run(
                     cmd,
-                    input=task_payload + "\n",
-                    capture_output=True,
-                    text=True,
+                    input=(task_payload + "\n").encode("utf-8"),
+                    stdout=stdout_file,
+                    stderr=stderr_file,
                     timeout=timeout,
                 )
-            finally:
-                os.unlink(cfg_path)
-        else:
-            cmd = [python_bin, "-m", worker_module]
-            proc = subprocess.run(
-                cmd,
-                input=task_payload + "\n",
-                capture_output=True,
-                text=True,
-                timeout=timeout,
+        except subprocess.TimeoutExpired:
+            return _make_failed_result(
+                seed,
+                config,
+                f"Sandbox worker timed out after {timeout} seconds",
             )
-    except subprocess.TimeoutExpired:
+
+        stdout_text, stdout_size = _read_text_with_limit(stdout_file, limit=max_output_bytes)
+        stderr_text, stderr_size = _read_text_with_limit(stderr_file, limit=max_output_bytes)
+
+    if stdout_text is None:
         return _make_failed_result(
             seed,
             config,
-            f"Sandbox worker timed out after {timeout} seconds",
+            f"Sandbox worker exceeded stdout limit of {max_output_bytes} bytes ({stdout_size} bytes written)",
+        )
+    if stderr_text is None:
+        return _make_failed_result(
+            seed,
+            config,
+            f"Sandbox worker exceeded stderr limit of {max_output_bytes} bytes ({stderr_size} bytes written)",
         )
 
     # Try to parse the worker's JSON output regardless of exit code -
     # the worker writes structured errors to stdout before exiting.
     try:
-        output = json.loads(proc.stdout.strip())
+        output = json.loads(stdout_text.strip())
     except (json.JSONDecodeError, ValueError):
         output = None
 
@@ -378,5 +442,5 @@ def run_sandboxed_simulation(
         return _make_failed_result(seed, config, output.get("error", "Unknown sandbox error"))
 
     # No valid JSON on stdout - fall back to stderr / exit code
-    error = proc.stderr.strip() or f"Sandbox worker exited with code {proc.returncode}"
+    error = stderr_text.strip() or f"Sandbox worker exited with code {proc.returncode}"
     return _make_failed_result(seed, config, error)
