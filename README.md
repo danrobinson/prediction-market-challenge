@@ -22,20 +22,41 @@ it settles to `0`.
   Local simulator, strategy API, CLI, and scoring implementation.
 - `examples/starter_strategy.py`
   Minimal example strategy that uses the public participant API.
-- `tests/test_orderbook_pm_challenge.py`
-  Basic coverage for book mechanics and simulation behavior.
+- `tests/`
+  Coverage for book mechanics, simulation behavior, sandbox, and parallelism.
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
+```bash
+# Install dependencies and create virtualenv
+uv sync --dev
+
+# Optional: install scientific computing libraries (numpy, scipy, pandas)
+uv sync --extra scientific
+```
 
 ## Run It
 
 ```bash
 # Quick smoke run
-python3 -m orderbook_pm_challenge run examples/starter_strategy.py --simulations 5 --steps 100
+uv run orderbook-pm run examples/starter_strategy.py --simulations 5 --steps 100
 
 # Full JSON output
-python3 -m orderbook_pm_challenge run examples/starter_strategy.py --simulations 5 --steps 100 --json
+uv run orderbook-pm run examples/starter_strategy.py --json
+
+# Parallel execution (4 workers)
+uv run orderbook-pm run examples/starter_strategy.py --workers 4
+
+# Sandboxed execution (restricted imports/builtins, nsjail if available)
+uv run orderbook-pm run examples/starter_strategy.py --sandbox
+
+# Both
+uv run orderbook-pm run examples/starter_strategy.py --sandbox --workers 4
 
 # Run tests
-python3 -m unittest discover -s tests -v
+uv run pytest
 ```
 
 ## Main Entry Points
