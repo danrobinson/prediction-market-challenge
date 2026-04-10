@@ -4,7 +4,7 @@ import unittest
 
 from orderbook_pm_challenge.config import ChallengeConfig, CompetitorConfig, JumpDiffusionConfig
 from orderbook_pm_challenge.engine import SimulationEngine
-from orderbook_pm_challenge.market import PredictionMarket
+from orderbook_pm_challenge.market import COMPETITOR, PARTICIPANT, PredictionMarket
 from orderbook_pm_challenge.types import PlaceOrder, Side
 
 
@@ -113,6 +113,33 @@ class OrderbookChallengeTests(unittest.TestCase):
         result = SimulationEngine(config, lambda: BadStrategy(), seed=0).run()
         self.assertTrue(result.failed)
         self.assertIn("price_ticks out of range", result.error or "")
+
+    def test_cancel_all_does_not_remove_competitor_order_after_future_id_collision(self) -> None:
+        market = PredictionMarket(ChallengeConfig())
+        market.initialize_competitor(0.503)
+
+        market.place_order(
+            PlaceOrder(side=Side.BUY, price_ticks=1, quantity=0.01, client_order_id="competitor-98"),
+            step=0,
+        )
+        self.assertIn("competitor-98", market._participant_order_ids)
+        self.assertEqual(market._orders["competitor-98"].owner, PARTICIPANT)
+
+        market._pending_competitor_replenishments.append((Side.BUY, 50))
+        market.refresh_competitor(step=1)
+
+        self.assertEqual(market._orders["competitor-98"].owner, PARTICIPANT)
+        self.assertIn("competitor-99", market._orders)
+        self.assertEqual(market._orders["competitor-99"].owner, COMPETITOR)
+
+        market.cancel_all_orders()
+
+        self.assertNotIn("competitor-98", market._orders)
+        self.assertNotIn("competitor-98", market._participant_order_ids)
+        self.assertIn("competitor-99", market._orders)
+        self.assertEqual(market._orders["competitor-99"].owner, COMPETITOR)
+        self.assertIn("competitor-99", market._competitor_order_ids)
+        self.assertNotIn("competitor-99", market._participant_order_ids)
 
     def test_smoke_run_with_passive_strategy(self) -> None:
         config = ChallengeConfig(process=JumpDiffusionConfig(n_steps=25))

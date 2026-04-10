@@ -254,7 +254,14 @@ class PredictionMarket:
 
     def cancel_all_orders(self) -> None:
         for order_id in list(self._participant_order_ids):
-            self._remove_order(self._orders[order_id])
+            order = self._orders.get(order_id)
+            if order is None:
+                self._participant_order_ids.discard(order_id)
+                continue
+            if order.owner != PARTICIPANT:
+                self._participant_order_ids.discard(order_id)
+                continue
+            self._remove_order(order)
 
     def competitor_best_quotes(self) -> tuple[int | None, int | None]:
         bids = [order.price_ticks for order in self._competitor_orders() if order.side is Side.BUY]
@@ -417,6 +424,8 @@ class PredictionMarket:
         if quantity <= 0.0:
             return
         order_id = f"competitor-{next(self._order_counter)}"
+        while order_id in self._orders:
+            order_id = f"competitor-{next(self._order_counter)}"
         order = RestingOrder(
             order_id=order_id,
             owner=COMPETITOR,
